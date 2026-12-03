@@ -1033,7 +1033,7 @@ public class CalcService extends Service {
 
 ```java
 public class MainActivity extends AppCompatActivity {
-    private ICalc calcService;  // AIDL生成的接口
+    private ICalc calcService;
     private ServiceConnection connection;
 
     @Override
@@ -1044,18 +1044,8 @@ public class MainActivity extends AppCompatActivity {
         connection = new ServiceConnection() {
             @Override
             public void onServiceConnected(ComponentName name, IBinder service) {
-                // 关键：asInterface自动判断本地还是远程
+                // 连接成功后保存代理对象
                 calcService = ICalc.Stub.asInterface(service);
-                
-                // 在后台线程执行IPC（transact是同步阻塞的）
-                new Thread(() -> {
-                    try {
-                        int result = calcService.add(1, 2);
-                        Log.d("AIDL", "1 + 2 = " + result);
-                    } catch (RemoteException e) {
-                        Log.e("AIDL", "调用失败", e);
-                    }
-                }).start();
             }
 
             @Override
@@ -1064,9 +1054,31 @@ public class MainActivity extends AppCompatActivity {
             }
         };
 
-        // 绑定远程Service
+        // 绑定服务
         Intent intent = new Intent(this, CalcService.class);
         bindService(intent, connection, Context.BIND_AUTO_CREATE);
+
+        // 击按钮时按需调用
+        Button btnCalc = findViewById(R.id.btn_calc);
+        btnCalc.setOnClickListener(v -> {
+            // 判空：确保服务已经绑定成功
+            if (calcService == null) {
+                Toast.makeText(this, "服务尚未连接", Toast.LENGTH_SHORT).show();
+                return;
+            }
+
+            // 在后台线程执行IPC
+            new Thread(() -> {
+                try {
+                    int result = calcService.add(1, 2);
+                    Log.d("AIDL", "1 + 2 = " + result);
+                    // 如需更新UI，切回主线程：
+                    // runOnUiThread(() -> btnCalc.setText("结果: " + result));
+                } catch (RemoteException e) {
+                    Log.e("AIDL", "调用失败", e);
+                }
+            }).start();
+        });
     }
 
     @Override
@@ -1177,7 +1189,7 @@ public interface ICalc extends android.os.IInterface {
 
 ---
 
-同一个 `IBinder` 代理对象的调用按发送顺序串行执行，不会并发；不同代理对象之间的调用互不干扰，执行顺序无法保证，所以服务端 Binder 一定要考虑并发问题。
+同一个 IBinder 代理对象的调用按发送顺序串行执行，不会并发；不同代理对象之间的调用互不干扰，执行顺序无法保证，所以服务端 Binder 一定要考虑并发问题。
 
 ```java
 // === 客户端 ===
@@ -1202,10 +1214,6 @@ public class CalcService extends Service {
     }
 }
 ```
-
-
-
-
 
 #### 方向关键字（in/out/inout）
 
@@ -1397,15 +1405,20 @@ mRemote.transact(CODE, _data, null, IBinder.FLAG_ONEWAY);
 
 #### 回调机制
 
-客户端实现一个 AIDL 接口（回调接口），把它作为 Binder 对象传给服务端。之后服务端反过来通过这个 Binder 调用客户端，形成双向 IPC。
+AIDL 回调 = 客户端把自己的 `Stub` 注册给服务端，服务端通过对应的 `Proxy` 反向调用客户端。
+
+- 正向调用（注册/发任务）：客户端是 Client（用 `Proxy`），服务端是 Server（执行 `Stub`）。
+- 反向回调（通知结果）：服务端变成 Client（用 `Proxy`），客户端变成 Server（执行 `Stub`）。
+
+标准实战写法：
 
 1）定义两个 AIDL 接口
 
 ```java
 // IRemoteCallback.aidl
 interface IRemoteCallback {
-    void onProgress(int progress);   // 默认同步调用
-    oneway void onDone(String result); // 异步调用，不阻塞服务端
+    void onProgress(int progress);     // 默认同步调用（阻塞服务端，直到客户端执行完）
+    oneway void onDone(String result); // 异步调用（非阻塞，发完即返回，不阻塞服务端）
 }
 
 // IRemoteService.aidl
@@ -1417,311 +1430,232 @@ interface IRemoteService {
 }
 ```
 
-2）服务端：用 `RemoteCallbackList` 管理回调
+2）服务端：使用 `RemoteCallbackList` 管理回调
 
 ```java
 public class RemoteService extends Service {
-    
+
     /**
-     * 回调列表管理器
-     * 为什么不用ArrayList？
-     * - 跨进程传递后，同一回调对象每次会被反序列化成新的Proxy实例
-     * - ArrayList.remove() 依赖 equals()，但 Proxy 对象每次都不相同
-     * - RemoteCallbackList 内部以 cb.asBinder()（底层 Binder 对象）作为 key
-     * - 自动处理死亡（linkToDeath），线程安全
-     * 跨进程传递后，客户端的同一个回调对象每次到服务端都会被反序列化成新的代理对象，所以 `list.remove(cb)` 删不掉。`RemoteCallbackList` 内部以 `cb.asBinder()`（同一个底层 Binder）作为 key，因此注册和注销能对上。它还会通过 `linkToDeath` 在客户端进程死亡时自动移除回调，并且是线程安全的。
+     * 跨进程回调管理器
+     *
+     * 为什么不用 ArrayList？
+     * 1. 同一客户端回调跨进程传递时，服务端每次 asInterface() 都会 new 一个新的 Proxy，
+     *    ArrayList.remove() 依赖 equals()，会导致注销失败。
+     * 2. RemoteCallbackList 以 cb.asBinder()（底层同一个 BinderProxy）作为 Map 的 key，
+     *    注册和注销才能准确匹配。
+     * 3. 内部通过 linkToDeath 自动监听客户端死亡并清理回调，且注册/注销线程安全。
      */
     private final RemoteCallbackList<IRemoteCallback> mCallbacks = new RemoteCallbackList<>();
 
-    /**
-     * Binder服务实现
-     * 继承IRemoteService.Stub，实现AIDL接口定义的方法
-     */
     private final IRemoteService.Stub mBinder = new IRemoteService.Stub() {
-        
-        /**
-         * 客户端调用registerCallback(mCallback)时，mCallback是Stub实例
-         * 传到服务端后变成Proxy实例，但底层Binder对象是同一个
-         */
-        public void registerCallback(IRemoteCallback cb) { 
-            // cb就是BinderProxy
+        @Override
+        public void registerCallback(IRemoteCallback cb) {
+            // cb 是 IRemoteCallback.Stub.Proxy，cb.asBinder() 是底层 BinderProxy
             if (cb != null) {
-                mCallbacks.register(cb);  // 加入回调列表
+                mCallbacks.register(cb);
             }
         }
-        
-        /**
-         * 客户端主动调用或进程死亡时触发
-         * RemoteCallbackList会自动通过linkToDeath清理死亡进程的回调
-         */
+
+        @Override
         public void unregisterCallback(IRemoteCallback cb) {
+            // 仅客户端主动解绑时调用；若客户端异常死亡，RemoteCallbackList 会通过 DeathRecipient 自动清理
             if (cb != null) {
-                mCallbacks.unregister(cb);  // 从列表中移除
+                mCallbacks.unregister(cb);
             }
         }
-        
-        /**
-         * 启动任务，这里模拟一个异步任务，完成后通知所有
-         */
-        public void startTask() { 
-            // 开启子线程执行耗时任务，避免阻塞Binder线程池
+
+        @Override
+        public void startTask() {
+            // Binder 方法运行在 Binder 线程池，耗时操作需切到工作线程，让 startTask() 尽快返回
             new Thread(() -> {
                 try {
                     Thread.sleep(2000);
                 } catch (InterruptedException e) {
-                    e.printStackTrace();
+                    Thread.currentThread().interrupt();
                 }
-                notifyDone("任务完成");  // 通知所有端
-            }).start(); 
+                notifyDone("任务完成");
+            }).start();
         }
     };
 
     /**
-     * 通知所有端任务完成
-     * 核心方法：遍历回调列表并逐个调用
-     * 
+     * 广播通知所有客户端
+     *
      * 关键约束：
-     * 1. beginBroadcast() 和 finishBroadcast() 必须成对调用
-     * 2. 遍历过程中不能register/unregister，否则抛ConcurrentModifiedException
-     * 3. 必须在finally中调用finishBroadcast()，否则后续beginBroadcast()会失败
+     * 1. beginBroadcast() 和 finishBroadcast() 必须成对调用（finish 放 finally）。
+     * 2. 不支持并发/重入调用 beginBroadcast()，否则抛 IllegalStateException，多线程触发需加 synchronized。
+     * 3. 广播期间其他线程可正常 register/unregister（因为内部已复制快照），不会抛 ConcurrentModificationException。
      */
-    private void notifyDone(String r) {
-        // 返回当前注册的回调数量，内部会加锁并复制当前回调到临时数组，避免遍历过程中被修改
+    private synchronized void notifyDone(String result) {
         int n = mCallbacks.beginBroadcast();
-        
         try {
-            // 遍历所有注册的回调
             for (int i = 0; i < n; i++) {
-                try { 
-                    // 获取第i个回调对象（IRemoteCallback.Proxy）
-                    // 调用onDone()会通过Binder驱动反向调用客户端的Stub.onTransact()
-                    mCallbacks.getBroadcastItem(i).onDone(r); 
-                } catch (RemoteException e) { 
-                    // 端进程已死或连接断开
-                    // RemoteCallbackList会自动检测到并清理该回调
-                    // 无需手动处理
+                try {
+                    // 取出 IRemoteCallback.Stub.Proxy，经 Binder 驱动反向调用客户端 Stub
+                    mCallbacks.getBroadcastItem(i).onDone(result);
+                } catch (RemoteException e) {
+                    // 客户端已死或连接断开，RemoteCallbackList 会自动清理，无需手动移除
                 }
             }
         } finally {
-            // 结束广播，释放锁并清空临时数组
-            // 必须在finally中调用，确保异常情况下也能释放
             mCallbacks.finishBroadcast();
         }
     }
 
-    /**
-     * 绑定服务时返回Binder对象
-     * 客户端通过bindService()绑定后，系统调用此方法获取IBinder
-     * 客户端拿到后通过IRemoteService.Stub.asInterface(b)转换为Proxy
-     */
-    @Override 
-    public IBinder onBind(Intent i) { 
-        return mBinder;  // 返回服务实现对象
+    @Override
+    public IBinder onBind(Intent intent) {
+        return mBinder; // 返回 Stub 实体；跨进程时驱动转为 BinderProxy 交给客户端
     }
-    
-    /**
-     * 服务销毁时清理资源
-     * 必须调用kill()释放所有回调引用，防止内存泄漏
-     */
-    @Override 
-    public void onDestroy() { 
-        mCallbacks.kill();  // 清空回调列表并释放资源
+
+    @Override
+    public void onDestroy() {
+        mCallbacks.kill(); // 清空回调并解除所有 DeathRecipient 监听，防止内存泄漏
         super.onDestroy();
     }
 }
 ```
 
-3）客户端
+3）客户端：实现回调 `Stub` 并注册
 
 ```java
+// 客户端实现回调的真实对象（Stub）
 private final IRemoteCallback.Stub mCallback = new IRemoteCallback.Stub() {
-    public void onProgress(int p) { 
-      	mHandler.post(() -> updateUi(p)); 
+    @Override
+    public void onProgress(int p) {
+        // 运行在客户端的 Binder 线程池，更新 UI 必须切回主线程
+        mHandler.post(() -> updateUi(p));
     }
-    public void onDone(String r)  { 
-      	mHandler.post(() -> showResult(r)); 
+
+    @Override
+    public void onDone(String r) {
+        mHandler.post(() -> showResult(r));
     }
 };
 
 private final ServiceConnection mConn = new ServiceConnection() {
-    public void onServiceConnected(ComponentName n, IBinder b) {
-        mService = IRemoteService.Stub.asInterface(b);
-        try { 
-          	mService.registerCallback(mCallback); 
-          	mService.startTask(); 
-        } catch (RemoteException e) { 
-          	e.printStackTrace(); 
+    @Override
+    public void onServiceConnected(ComponentName name, IBinder service) {
+        mService = IRemoteService.Stub.asInterface(service);
+        try {
+            mService.registerCallback(mCallback); // 把自己的 Stub 传给服务端
+            mService.startTask();
+        } catch (RemoteException e) {
+            e.printStackTrace();
         }
     }
-    public void onServiceDisconnected(ComponentName n) { 
-      	mService = null; 
+
+    @Override
+    public void onServiceDisconnected(ComponentName name) {
+        mService = null;
     }
 };
 
-@Override 
+@Override
 protected void onDestroy() {
-    try { 
-      	if (mService != null) {
-        		mService.unregisterCallback(mCallback); 
-      	}
+    try {
+        if (mService != null) {
+            mService.unregisterCallback(mCallback);
+        }
     } catch (RemoteException ignored) {}
     unbindService(mConn);
     super.onDestroy();
 }
 ```
 
+----
 
+底层展开对比：普通调用 vs 回调调用
 
-
-
-1. 客户端的 `Stub` 本身就是 `Binder` 实体，传给服务端时，Binder 驱动会把它转换成服务端进程中的 `BinderProxy`。
-2. 服务端调用 `cb.onDone()` 时，实际走的是 `Proxy → transact → 驱动 → 客户端 Stub.onTransact`。
-3. 此时双方的角色互换：客户端变成了这次调用的“服务端”。
-
-
-
-
-
-> **AIDL 回调 = Client 把自己的 Stub 注册到 Server，Server 通过持有的 Proxy 反向调用 Client 的 Stub**
-
-这就是"反转"的本质：**Stub 和 Proxy 的角色在两次调用中互换了**。
-
-
-
-
-
-
-
-正常写法：客户端 → 服务端
+1）普通调用（客户端 → 服务端，以 `ICalc.add(1, 2)` 为例）
 
 ```java
-// ICalc.aidl
-interface ICalc { int add(int a, int b); }
-
-// 服务端实现真实对象（Stub）
-public class CalcService extends Service {
-    private final ICalc.Stub mBinder = new ICalc.Stub() {
-        @Override public int add(int a, int b) { return a + b; }   // 真正执行的地方
-    };
-    @Override public IBinder onBind(Intent i) { return mBinder; }  // 交给系统
-}
-
-// 客户端拿到代理并调用
-public void onServiceConnected(ComponentName n, IBinder service) {
-    // service = BinderProxy
-    calcService = ICalc.Stub.asInterface(service);   // = ICalc.Stub.Proxy
-    int r = calcService.add(1, 2);                    // 阻塞，直到拿到 3
-}
-```
-
-AIDL 简化了下面的代码：
-
-```java
-// 客户端进程：ICalc.Stub.Proxy
-public int add(int a, int b) {
-    data.writeInt(a); data.writeInt(b);
-    mRemote.transact(TRANSACTION_add, data, reply, 0);  // mRemote = service(BinderProxy)
-    return reply.readInt();                             // 读出返回值 3
-}
+// 客户端进程：ICalc.Stub.Proxy.add
+data.writeInt(a);
+data.writeInt(b);
+mRemote.transact(TRANSACTION_add, data, reply, 0); // mRemote = 指向服务端的 BinderProxy
+return reply.readInt();                            // 同步阻塞，直到读出结果 3
 
 // 服务端进程：ICalc.Stub.onTransact
 case TRANSACTION_add:
     int a = data.readInt(), b = data.readInt();
-    int result = this.add(a, b);                        // 调用自己的实现
-    reply.writeInt(result);                             // 写回结果
+    int result = this.add(a, b);                   // 执行服务端实现
+    reply.writeInt(result);
 ```
 
+2）回调调用（先注册，再反向调用）
 
-
-
-
-回调写法：服务端 → 客户端
+阶段 A：注册回调（客户端 → 服务端，正常正向调用）
 
 ```java
-// IRemoteCallback.aidl
-interface IRemoteCallback { void onDone(String result); }
-// IRemoteService.aidl
-interface IRemoteService { void registerCallback(IRemoteCallback cb); void startTask(); }
-
-
-// 客户端实现真实对象（Stub）：角色反过来了
-private final IRemoteCallback.Stub mCallback = new IRemoteCallback.Stub() {
-    @Override public void onDone(String r) {          // 真正执行的地方（在客户端）
-        mHandler.post(() -> textView.setText(r));      // Binder 线程，切回主线程
-    }
-};
-
-// 客户端把它“递”给服务端：这一步本身是一次正常调用
-public void onServiceConnected(ComponentName n, IBinder service) {
-    mService = IRemoteService.Stub.asInterface(service);
-    mService.registerCallback(mCallback);   // 把自己的 Stub 作为参数传过去
-    mService.startTask();                   // 立即返回，不等结果
-}
-```
-
-```java
-// 服务端保存cb，任务完成后反向调用
-// IRemoteCallback.Stub.Proxy
-public void registerCallback(IRemoteCallback cb) { mCallbacks.register(cb); }
-
-public void startTask() {
-    new Thread(() -> {
-        String result = doHeavyWork();
-        int n = mCallbacks.beginBroadcast();
-        for (int i = 0; i < n; i++) {
-            try { mCallbacks.getBroadcastItem(i).onDone(result); }  // cb.onDone()
-            catch (RemoteException ignored) {}
-        }
-        mCallbacks.finishBroadcast();
-    }).start();
-}
-```
-
-AIDL 简化了下面的代码：
-
-```java
-// 客户端：IRemoteService.Stub.Proxy.registerCallback
-data.writeStrongBinder(cb.asBinder());          // 写入的是客户端的 Stub（Binder 实体）
+// 客户端进程：IRemoteService.Stub.Proxy.registerCallback
+data.writeStrongBinder(cb.asBinder());             // 写入客户端的 Stub（Binder 实体）
 mRemote.transact(TRANSACTION_registerCallback, data, reply, 0);
 
-// 服务端：IRemoteService.Stub.onTransact
+// 服务端进程：IRemoteService.Stub.onTransact
 case TRANSACTION_registerCallback:
-    IBinder b = data.readStrongBinder();          // 驱动已把它转成 BinderProxy
-    IRemoteCallback cb = IRemoteCallback.Stub.asInterface(b);  // = IRemoteCallback.Stub.Proxy
-    this.registerCallback(cb);                    // 进入你的实现，存起来
+    IBinder b = data.readStrongBinder();                      // 驱动已转为 BinderProxy
+    IRemoteCallback cb = IRemoteCallback.Stub.asInterface(b); // 包装为 IRemoteCallback.Stub.Proxy
+    this.registerCallback(cb);                                // 存入 RemoteCallbackList
 ```
+
+阶段 B：触发回调（服务端 → 客户端，角色反转）
 
 ```java
 // 服务端进程：IRemoteCallback.Stub.Proxy.onDone
 data.writeString(r);
-mRemote.transact(TRANSACTION_onDone, data, reply, 0);   // mRemote = 指向客户端的 BinderProxy
+// 若接口声明了 oneway，flags 为 IBinder.FLAG_ONEWAY 且无需等待 reply；否则为 0（同步阻塞）
+mRemote.transact(TRANSACTION_onDone, data, null, IBinder.FLAG_ONEWAY); // mRemote = 指向客户端的 BinderProxy
 
 // 客户端进程：IRemoteCallback.Stub.onTransact
 case TRANSACTION_onDone:
-    this.onDone(data.readString());                       // 调用 ① 的 mCallback.onDone
+    this.onDone(data.readString());                // 最终执行客户端的 mCallback.onDone()
+```
+
+---
+
+1）BinderProxy 是啥？
+
+由于**跨进程内存隔离**，真正的 `IRemoteCallback.Stub` 对象活在客户端进程的堆内存中，服务端不可能直接持有它的 Java 引用。因此客户端把 `Stub` 传过去时，Binder 驱动在内核中做了转换：
+
+- **客户端发出**：Binder 实体（`BINDER_TYPE_BINDER`）
+- **服务端收到**：Binder 引用句柄（`BINDER_TYPE_HANDLE`），在 Java 层表现为 `BinderProxy`
+
+*(注：同进程场景不走 Binder 驱动，直接传递原对象引用；`asInterface()` 会通过 `queryLocalInterface()` 直接返回原 `Stub` 实体。)*
+
+2）为什么还要在 `BinderProxy` 外再包一层 `Stub.Proxy`？
+
+`data.readStrongBinder()` 拿到的 `BinderProxy` 是底层通用通信对象，**只认 `transact(code, data, reply, flags)`**，不认识业务方法（如 `onDone(String result)`）。
+
+`IRemoteCallback.Stub.asInterface(b)` 将其包装为 `IRemoteCallback.Stub.Proxy`（内部持有 `mRemote = b`），负责把业务方法“翻译”成 Binder 通信：
+
+```text
+服务端调用 cb.onDone("任务完成")
+  → IRemoteCallback.Stub.Proxy（将参数序列化进 Parcel）
+  → BinderProxy.transact()（发起跨进程请求）
+  → Binder 驱动（根据句柄路由回客户端进程）
+  → 客户端 IRemoteCallback.Stub.onTransact()（反序列化参数）
+  → 执行客户端真正的 mCallback.onDone()
 ```
 
 
 
 
 
+**谁收到裸 `IBinder`，谁就调 `asInterface`。**
+
+- `bindService` 让**客户端**收到裸 `IBinder` → 客户端在 `onServiceConnected` 调 `ICalc.Stub.asInterface()`。
+- `registerCallback` 让**服务端**收到裸 `IBinder` → 服务端在 `onTransact` 调 `IRemoteCallback.Stub.asInterface()`。
 
 
 
+不用 AIDL、纯原生 Binder 的写法，**根本没有 `Stub`、`Proxy` 和 `asInterface`**——客户端直接拿裸的 `IBinder`调 `transact()`，服务端直接继承 `Binder` 重写 `onTransact()`：
+
+- **原生 Binder**：只有 `IBinder.transact()` 和 `Binder.onTransact()`，每次调用都要自己管 `code`、手动打包/拆包 `Parcel`、手动 `recycle()`，非常繁琐且易错。
+- **AIDL**：本质只是个**代码生成工具**——帮你把上面那套 `Parcel` 打包/拆包模板代码封装成 `Stub`（服务端）和 `Proxy`（客户端），再配一个 `asInterface()` 帮你把裸 `IBinder` 包成 `Proxy`，让你能直接写 `calcService.add(1, 2)`。
 
 
 
-
-
-
-
-
-
-
-
-
-
-
+如果你**彻底抛开 AIDL、只看纯 Binder 底层**，就完全不需要 `asInterface` 和 `Proxy`，直接传裸 `IBinder`：
 
 
 
@@ -1729,13 +1663,131 @@ case TRANSACTION_onDone:
 
 `writeNoException` / `readException`，以及 `DeadObjectException`、`TransactionTooLargeException`。
 
+
+
++ writeNoException() / readException()：
++ 跨进程无法直接 `throw` 异常到对方进程，AIDL 通过 `Parcel` 头部的异常码来传递：
+  - **服务端**执行完方法后，AIDL 会调 `reply.writeNoException()`（写入状态码 `0`）；如果服务端抛出了**可跨进程传递的异常**，Binder 底层会写入对应异常码和消息。
+  - **客户端**在 `transact()` 返回后先调 `reply.readException()`：读到 `0` 就继续读返回值；读到异常码就在客户端**重新抛出同名异常**。
+  - **注意**：**不是所有异常都能跨进程！** 只有 `SecurityException`、`IllegalArgumentException`、`NullPointerException`、`IllegalStateException`、`UnsupportedOperationException` 等少数内置异常能传回客户端；自定义异常或 `IOException` 等**传不过去**，会直接在服务端进程崩溃（或被吞掉）。
++ DeadObjectException：发起 IPC 时，对端进程已经死了，持有的 BinderProxy 失效。
++ TransactionTooLargeException：单次或并发 Binder 传输的数据超过了 Binder 缓冲区上限（约 1MB，且是进程内所有正在进行的 Binder 事务共享的），常见于在 AIDL 里直接传大图 Bitmap 或超大列表。
+  + **发请求（客户端 → 服务端）**：数据拷进 **服务端** 的 1MB 缓冲区 → 请求参数太大，爆的是**服务端**的缓冲区。
+  + **写返回（服务端 → 客户端）**：返回值拷进 **客户端** 的 1MB 缓冲区 → 返回结果太大，爆的是**客户端**的缓冲区。
+  + 所有调用方共享这 1MB。**单次 Binder 传输尽量控制在几十 KB 以内，不要逼近 1MB**，因为你永远不知道同一时刻还有没有其他线程或其他进程也在往这个目标进程发数据。
+
+
+
+
+
+跨进程无法直接 `throw` 异常到对方进程，AIDL 通过 `Parcel` 头部的异常码来传递：
+
+- **服务端**执行完方法后，AIDL 会调 `reply.writeNoException()`（写入状态码 `0`）；如果服务端抛出了**可跨进程传递的异常**，Binder 底层会写入对应异常码和消息。
+- **客户端**在 `transact()` 返回后先调 `reply.readException()`：读到 `0` 就继续读返回值；读到异常码就在客户端**重新抛出同名异常**。
+- **注意**：**不是所有异常都能跨进程！** 只有 `SecurityException`、`IllegalArgumentException`、`NullPointerException`、`IllegalStateException`、`UnsupportedOperationException` 等少数内置异常能传回客户端；自定义异常或 `IOException` 等**传不过去**，会直接在服务端进程崩溃（或被吞掉）。
+
+什么不干脆序列化任意异常？
+
+**客户端可能没有这个类**：服务端自定义的异常类，客户端进程里未必存在，反序列化会直接 `ClassNotFoundException`。
+
+1. **安全风险**：Java 原生反序列化不可信对象存在反序列化漏洞；跨进程双方可能是不同权限的 App 和系统服务（如 `system_server`），不能随便反序列化对端对象。
+2. **性能和体积**：完整 `Exception`（含堆栈帧、cause 链）序列化又慢又占空间，不符合 Binder 轻量高速的设计。
+3. **语义边界**：白名单里基本都是**“调用方的问题”**（没权限、传参非法、状态不对），应该直接甩回给客户端；而服务端内部故障（如 `IOException`、数据库挂了）本就不该直接把内部实现细节抛给调用方，应该自己兜底或通过**返回值/错误码**通知客户端。
+
+
+
+
+
+1. **定位是“高频小信令”，不是“大文件管道”**
+
+   Binder 专为**低延迟 RPC**（如启动 Activity、传 Intent、调系统接口）设计，每次通常只有几百字节到几 KB。如果允许传大块数据，会长时间霸占有限的 **Binder 线程池（默认最多 16 个线程）**，导致整个 App 甚至系统卡顿。
+
+2. **防止流氓 App 打垮系统服务（安全与稳定性）**
+
+   所有 App 都在和 `system_server` 通信。如果不限制大小，某个异常 App 发几个超大请求就能把 `system_server` 的缓冲区或内存打爆；限制 1MB（且异步 `oneway` 上限减半为 512KB）可以控制影响范围。
+
+3. **大数据有更优解（零拷贝）**
+
+   Binder 本身还是要做 **1 次内存拷贝**，传大对象效率并不高；而通过 Binder 传一个 **`SharedMemory`（ashmem 共享内存）** 或 **`ParcelFileDescriptor`（文件句柄）**，在 Binder 里只占几十字节，真正的数据通过共享内存实现 **0 次拷贝**。
+
+**一句话总结：** Binder 就像**传快递单号**的通道（1MB 绰绰有余），真正的大件货物应该放进**共享内存/文件**里，只把句柄通过 Binder 递过去。
+
+
+
+
+
 #### 死亡通知
 
-死亡通知：`linkToDeath` / `binderDied`。
+客户端怎么知道服务端进程“意外挂了”？（`onServiceDisconnected` 只在 Service 连接断开时回调，如果是通过参数拿到的回调 `IBinder` 或无 `ServiceConnection` 的 Binder，就需要自己监听。）
+
+- **原理**：客户端给 `BinderProxy` 注册一个 `IBinder.DeathRecipient` 监听器；一旦对端进程死亡，Binder 驱动会立刻通知并回调 `binderDied()`（运行在 **Binder 线程**）。
+- **标准写法**：
+
+```java
+private final IBinder.DeathRecipient mDeathRecipient = new IBinder.DeathRecipient() {
+    @Override
+    public void binderDied() {
+        if (mService != null) {
+            mService.asBinder().unlinkToDeath(this, 0); // 解除监听
+            mService = null;
+        }
+        // 在这里触发重连逻辑（如重新 bindService）
+    }
+};
+
+// 绑定成功后注册死亡代理
+mService = IRemoteService.Stub.asInterface(service);
+service.linkToDeath(mDeathRecipient, 0);
+```
+
+*(顺便一提：前面学的 `RemoteCallbackList` 内部就是靠 `linkToDeath` 自动清理死掉的客户端回调的。)*
+
+
 
 #### 调用方身份
 
-调用方身份：`getCallingUid` / `getCallingPid`，以及 `clearCallin
+#### `Binder.getCallingUid()` / `Binder.getCallingPid()`
+
+- **作用**：在服务端 `Stub` 方法里，获取**发起这次 IPC 的客户端进程的 UID（应用身份）和 PID（进程 ID）**。
+- **为什么可靠**：这两个值由 **Binder 驱动从内核直接写入**，客户端无法伪造，专门用于服务端鉴权：
+
+```java
+// 服务端校验客户端是否有指定权限
+int result = checkCallingPermission("com.example.MY_PERMISSION");
+if (result != PackageManager.PERMISSION_GRANTED) {
+    throw new SecurityException("无权调用");
+}
+```
+
+*(注意：如果在同进程调用，`getCallingUid/Pid` 返回的是当前进程自己。)*
+
+
+
+
+
+#### 2. `Binder.clearCallingIdentity()` / `Binder.restoreCallingIdentity(token)`
+
+- **场景**：假设 App A 调用你的系统/特权服务 B，服务 B 校验完 App A 合法后，**B 自己需要去调另一个高权限系统服务 C**。
+- **问题**：此时 Binder 线程里记录的“调用方身份”还是 **App A 的 UID**，直接调 C 会因为 App A 没权限而报错。
+- **解决**：先清除调用方身份（临时切换成 **B 自己的身份**），调完再恢复：
+
+```java
+// 1. 先用 App A 的身份完成鉴权
+enforcePermission();
+
+// 2. 清除调用方身份，后续操作以服务端自己的 UID 执行
+long token = Binder.clearCallingIdentity();
+try {
+    callOtherPrivilegedService(); // 以服务端自身权限调用
+} finally {
+    // 3. 务必在 finally 中恢复原调用方身份，避免污染后续代码
+    Binder.restoreCallingIdentity(token);
+}
+```
+
+
+
+
 
 ### 使用 ContentProvider
 
