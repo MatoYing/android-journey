@@ -944,7 +944,7 @@ intent.putExtras(bundle);          // 将传入Bundle的全部键值合并到mEx
 intent.getIntExtra("id", 0);       // mExtras.getInt("id", 0)
 ```
 
-### 使用文件共享（无用）
+### 使用文件共享（不用）
 
 两个进程通过读写同一个文件来交换数据，这个显然多进程下是不可靠的。
 
@@ -961,15 +961,140 @@ FileReader reader = new FileReader(file);
 reader.close();
 ```
 
-SharedPreferences 和上面本质上同理，只不过加了内存缓存机制，但仍然是不可靠的。
+SharedPreferences 和上面本质上同理，只不过加了内存缓存机制，但仍然是不可靠的，并且已经废弃。
 
-### 使用 Messenger（过时）
+### 使用 Messenger
 
-Messenger 是 Android 提供的一种跨进程通信（IPC）机制，基于 Handler 和 Message 实现，它是 AIDL 的简化替代方案。现在用的很少，原因如下：
+Messenger 是用 AIDL 写好的一个现成接口，不用 Messenger 类，手写 AIDL 也能达到同样效果。
 
-- 难以支持同步调用：它本质上是单向异步消息机制。虽然可以在客户端通过 `msg.replyTo = clientMessenger` 让服务端回复，但这属于“发消息-等回调”，无法像普通方法调用那样直接 `int result = service.calculate()` 同步拿返回值。
-- 串行处理有性能瓶颈：Messenger 内部是单线程排队。如果客户端短时间内发送大量 IPC 请求，或者服务端在处理某一条消息时耗时较长，后续的所有消息都会被阻塞堆积，吞吐量极低，无法利用多核 CPU 的并发能力。
-- 可读性极差，难以维护：数据全部只能硬编码塞进 `msg.what`、`msg.arg1`、`msg.arg2` 或者 `msg.setData(Bundle)` 里面。业务复杂时，代码里充斥着大量的 `switch(msg.what)` 和拆解 Bundle，根本无法做接口抽象与编译期类型约束。
+```
+客户端进程                              服务端进程
+Messenger(客户端 Handler)  ◀──replyTo──  Messenger(服务端 Handler)
+        │                                      ▲
+        └──────────── Message ─────────────────┘
+                   通过 Binder 传递
+```
+
+```java
+// IMyMessenger.aidl
+oneway interface IMyMessenger {
+    void send(in Message message);
+}
+```
+
+几个核心角色：
+
++ Messenger：Binder 代理的包装类。
++ Handler：消息处理器，消息的接收和处理者，只存在于服务端
++ Message：数据对象，传输的数据载体（what + Bundle + replyTo）
+
+与 AIDL 的差别：
+
+| 维度         | Messenger              | 自己写 AIDL              |
+| ------------ | ---------------------- | ------------------------ |
+| 接口         | 固定只有 send(Message) | 任意方法、任意参数       |
+| 需要写 .aidl | 否                     | 是                       |
+| 同步调用     | 否（oneway）           | 可以                     |
+| 返回值       | 无，靠 replyTo 回传    | 方法直接返回             |
+| 回调         | 手动用 replyTo         | 定义注册/注销方法        |
+| 并发         | 单 Handler 串行        | 多线程并发，自己处理     |
+| 代码量       | 几十行                 | 接口 + 实现 + 客户端逻辑 |
+| 灵活性       | 低                     | 高                       |
+
+例子：
+
+服务端：
+
+```java
+public class MyService extends Service {
+
+    private HandlerThread thread;
+    private Messenger messenger;
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        thread = new HandlerThread("Server");
+        thread.start();
+
+        Handler handler = new Handler(thread.getLooper()) {
+            @Override
+            public void handleMessage(Message msg) {
+                if (msg.what == 1 && msg.replyTo != null) {
+                    String name = msg.getData().getString("name", "world");
+                    Message reply = Message.obtain(null, 2);
+                    reply.getData().putString("result", "Hello, " + name);
+                    try {
+                        msg.replyTo.send(reply);
+                    } catch (RemoteException ignored) { }
+                }
+            }
+        };
+        messenger = new Messenger(handler);
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return messenger.getBinder();
+    }
+
+    @Override
+    public void onDestroy() {
+        thread.quitSafely();
+        super.onDestroy();
+    }
+}
+```
+
+客户端：
+
+```java
+public class ClientActivity extends AppCompatActivity {
+
+    private Messenger server;
+
+    // 收服务端回复
+    private final Messenger client = new Messenger(new Handler(Looper.getMainLooper()) {
+        @Override
+        public void handleMessage(Message msg) {
+            if (msg.what == 2) {
+                Toast.makeText(ClientActivity.this,
+                        msg.getData().getString("result"), Toast.LENGTH_SHORT).show();
+            }
+        }
+    });
+
+    private final ServiceConnection conn = new ServiceConnection() {
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder binder) {
+            server = new Messenger(binder);
+            Message msg = Message.obtain(null, 1);
+            msg.getData().putString("name", "Qoder");
+            msg.replyTo = client;
+            try {
+                server.send(msg);
+            } catch (RemoteException ignored) { }
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            server = null;
+        }
+    };
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        bindService(new Intent(this, MyService.class), conn, BIND_AUTO_CREATE);
+    }
+
+    @Override
+    protected void onStop() {
+        unbindService(conn);
+        super.onStop();
+    }
+}
+```
 
 ### 使用 AIDL
 
@@ -1383,32 +1508,28 @@ mRemote.transact(CODE, _data, null, IBinder.FLAG_ONEWAY);
 
 注意：
 
-+ 异步缓冲区很小，大约只有 Binder 缓冲区的一半，频繁发送或发送大数据，可能导致事务失败（TransactionTooLargeException）。
++ 异步缓冲区很小，大约只有 Binder 缓冲区的一半，频繁发送或发送大数据，可能导致事务失败（TransactionTooLargeException）。为什么上限 1MB？Binder 定位是控制通道（命令 + 小参数），不是数据通道。它的机制是任何进程首次用 Binder 时都要 mmap 预留 1MB 缓冲区的虚拟地址（App 进程启动即与 AMS 通信，等于人人都有），第一次有事务往缓冲区某处写数据时，触发缺页，进行分配，事务进行中时不可 swap。这样全系统几百进程，最坏就会有几百 MB 不可回收内存，另外如果缓冲区调大，这个上限全系统同步放大。
 
   ```
-  Binder 总缓冲区（默认 1MB）
+  Binder缓冲区（1MB，接收进程内所有事务共享）
   ┌─────────────────────────────────────┐
-  │  同步缓冲区（~512KB）               │  ← 常规调用使用
-  ├─────────────────────────────────────┤
-  │  异步缓冲区（~512KB）               │  ← oneway 调用使用
+  │           统一空闲池                 │
+  │                                     │
+  │  同步事务：可用全部空闲空间           │
+  │  异步事务(oneway)：累计占用 ≤ 一半    │
   └─────────────────────────────────────┘
   ```
-
-  | 调用方式                  | 缓冲区限制           | 典型问题           |
-  | :------------------------ | :------------------- | :----------------- |
-  | **常规调用**（同步）      | 同步缓冲区（~512KB） | 阻塞等待，不会累积 |
-  | **`oneway` 调用**（异步） | 异步缓冲区（~512KB） | 容易累积，可能溢出 |
-
+  
 + 同进程调用时，oneway 不生效，因为会直接调用本地方法，会在调用方线程上同步执行。
 
 + 如果需要结果，可以在参数里传一个 oneway 回调接口，让服务端处理完后再回调客户端。
 
 #### 回调机制
 
-AIDL 回调 = 客户端把自己的 `Stub` 注册给服务端，服务端通过对应的 `Proxy` 反向调用客户端。
+AIDL 回调 = 客户端把自己的 Stub 注册给服务端，服务端通过对应的 Proxy 反向调用客户端。
 
-- 正向调用（注册/发任务）：客户端是 Client（用 `Proxy`），服务端是 Server（执行 `Stub`）。
-- 反向回调（通知结果）：服务端变成 Client（用 `Proxy`），客户端变成 Server（执行 `Stub`）。
+- 正向调用（注册/发任务）：客户端是 Client（用 Proxy），服务端是 Server（执行 Stub）。
+- 反向回调（通知结果）：服务端变成 Client（用 Proxy），客户端变成 Server（执行 Stub）。
 
 标准实战写法：
 
@@ -1611,117 +1732,39 @@ case TRANSACTION_onDone:
     this.onDone(data.readString());                // 最终执行客户端的 mCallback.onDone()
 ```
 
----
-
-1）BinderProxy 是啥？
-
-由于**跨进程内存隔离**，真正的 `IRemoteCallback.Stub` 对象活在客户端进程的堆内存中，服务端不可能直接持有它的 Java 引用。因此客户端把 `Stub` 传过去时，Binder 驱动在内核中做了转换：
-
-- **客户端发出**：Binder 实体（`BINDER_TYPE_BINDER`）
-- **服务端收到**：Binder 引用句柄（`BINDER_TYPE_HANDLE`），在 Java 层表现为 `BinderProxy`
-
-*(注：同进程场景不走 Binder 驱动，直接传递原对象引用；`asInterface()` 会通过 `queryLocalInterface()` 直接返回原 `Stub` 实体。)*
-
-2）为什么还要在 `BinderProxy` 外再包一层 `Stub.Proxy`？
-
-`data.readStrongBinder()` 拿到的 `BinderProxy` 是底层通用通信对象，**只认 `transact(code, data, reply, flags)`**，不认识业务方法（如 `onDone(String result)`）。
-
-`IRemoteCallback.Stub.asInterface(b)` 将其包装为 `IRemoteCallback.Stub.Proxy`（内部持有 `mRemote = b`），负责把业务方法“翻译”成 Binder 通信：
-
-```text
-服务端调用 cb.onDone("任务完成")
-  → IRemoteCallback.Stub.Proxy（将参数序列化进 Parcel）
-  → BinderProxy.transact()（发起跨进程请求）
-  → Binder 驱动（根据句柄路由回客户端进程）
-  → 客户端 IRemoteCallback.Stub.onTransact()（反序列化参数）
-  → 执行客户端真正的 mCallback.onDone()
-```
-
-
-
-
-
-**谁收到裸 `IBinder`，谁就调 `asInterface`。**
-
-- `bindService` 让**客户端**收到裸 `IBinder` → 客户端在 `onServiceConnected` 调 `ICalc.Stub.asInterface()`。
-- `registerCallback` 让**服务端**收到裸 `IBinder` → 服务端在 `onTransact` 调 `IRemoteCallback.Stub.asInterface()`。
-
-
-
-不用 AIDL、纯原生 Binder 的写法，**根本没有 `Stub`、`Proxy` 和 `asInterface`**——客户端直接拿裸的 `IBinder`调 `transact()`，服务端直接继承 `Binder` 重写 `onTransact()`：
-
-- **原生 Binder**：只有 `IBinder.transact()` 和 `Binder.onTransact()`，每次调用都要自己管 `code`、手动打包/拆包 `Parcel`、手动 `recycle()`，非常繁琐且易错。
-- **AIDL**：本质只是个**代码生成工具**——帮你把上面那套 `Parcel` 打包/拆包模板代码封装成 `Stub`（服务端）和 `Proxy`（客户端），再配一个 `asInterface()` 帮你把裸 `IBinder` 包成 `Proxy`，让你能直接写 `calcService.add(1, 2)`。
-
-
-
-如果你**彻底抛开 AIDL、只看纯 Binder 底层**，就完全不需要 `asInterface` 和 `Proxy`，直接传裸 `IBinder`：
-
-
-
 #### 常见异常
 
-`writeNoException` / `readException`，以及 `DeadObjectException`、`TransactionTooLargeException`。
-
-
-
-+ writeNoException() / readException()：
-+ 跨进程无法直接 `throw` 异常到对方进程，AIDL 通过 `Parcel` 头部的异常码来传递：
-  - **服务端**执行完方法后，AIDL 会调 `reply.writeNoException()`（写入状态码 `0`）；如果服务端抛出了**可跨进程传递的异常**，Binder 底层会写入对应异常码和消息。
-  - **客户端**在 `transact()` 返回后先调 `reply.readException()`：读到 `0` 就继续读返回值；读到异常码就在客户端**重新抛出同名异常**。
-  - **注意**：**不是所有异常都能跨进程！** 只有 `SecurityException`、`IllegalArgumentException`、`NullPointerException`、`IllegalStateException`、`UnsupportedOperationException` 等少数内置异常能传回客户端；自定义异常或 `IOException` 等**传不过去**，会直接在服务端进程崩溃（或被吞掉）。
 + DeadObjectException：发起 IPC 时，对端进程已经死了，持有的 BinderProxy 失效。
-+ TransactionTooLargeException：单次或并发 Binder 传输的数据超过了 Binder 缓冲区上限（约 1MB，且是进程内所有正在进行的 Binder 事务共享的），常见于在 AIDL 里直接传大图 Bitmap 或超大列表。
-  + **发请求（客户端 → 服务端）**：数据拷进 **服务端** 的 1MB 缓冲区 → 请求参数太大，爆的是**服务端**的缓冲区。
-  + **写返回（服务端 → 客户端）**：返回值拷进 **客户端** 的 1MB 缓冲区 → 返回结果太大，爆的是**客户端**的缓冲区。
-  + 所有调用方共享这 1MB。**单次 Binder 传输尽量控制在几十 KB 以内，不要逼近 1MB**，因为你永远不知道同一时刻还有没有其他线程或其他进程也在往这个目标进程发数据。
 
++ TransactionTooLargeException：单次或并发 Binder 传输的数据超过了 Binder 缓冲区上限（约 1MB，且是进程内所有正在进行的 Binder 事务共享的），常见于在 AIDL 里直接传大图 Bitmap 或超大列表。单次 Binder 传输尽量控制在几十 KB 以内，不要逼近 1MB，因为你永远不知道同一时刻还有没有其他线程或其他进程也在往这个目标进程发数据。
+  + 发请求（客户端 → 服务端）：数据拷进服务端的 1MB 缓冲区 → 请求参数太大，爆的是服务端的缓冲区。
+  + 写返回（服务端 → 客户端）：返回值拷进客户端的 1MB 缓冲区 → 返回结果太大，爆的是客户端的缓冲区。
 
++ 其他 Exception：白名单中的原样透传，比如 SecurityException、IllegalArgumentException 等。白名单外的 RuntimeException 会降级成 RuntimeException，只保留 message；自定义异常想原样到达客户端，必须实现 Parcelable，并且客户端需原样定义好。
 
+  + 实现这些本质是通过 `reply.writeException()`、`reply.readException()` 实现的。
 
+  + 其他错误官方推荐通过 `ServiceSpecificException` 的方式。
 
-跨进程无法直接 `throw` 异常到对方进程，AIDL 通过 `Parcel` 头部的异常码来传递：
+    ```java
+    // 错误码常量可以定义在 AIDL 里（int ERROR_IO = 1），两端共享
+    throw new ServiceSpecificException(ERROR_IO, e.getMessage());
+    
+    // 客户端
+    ry {
+        ...
+    } catch (ServiceSpecificException e) {
+        if (e.errorCode == IRemoteService.ERROR_IO) {
+            ...
+        }
+    }
+    ```
 
-- **服务端**执行完方法后，AIDL 会调 `reply.writeNoException()`（写入状态码 `0`）；如果服务端抛出了**可跨进程传递的异常**，Binder 底层会写入对应异常码和消息。
-- **客户端**在 `transact()` 返回后先调 `reply.readException()`：读到 `0` 就继续读返回值；读到异常码就在客户端**重新抛出同名异常**。
-- **注意**：**不是所有异常都能跨进程！** 只有 `SecurityException`、`IllegalArgumentException`、`NullPointerException`、`IllegalStateException`、`UnsupportedOperationException` 等少数内置异常能传回客户端；自定义异常或 `IOException` 等**传不过去**，会直接在服务端进程崩溃（或被吞掉）。
-
-什么不干脆序列化任意异常？
-
-**客户端可能没有这个类**：服务端自定义的异常类，客户端进程里未必存在，反序列化会直接 `ClassNotFoundException`。
-
-1. **安全风险**：Java 原生反序列化不可信对象存在反序列化漏洞；跨进程双方可能是不同权限的 App 和系统服务（如 `system_server`），不能随便反序列化对端对象。
-2. **性能和体积**：完整 `Exception`（含堆栈帧、cause 链）序列化又慢又占空间，不符合 Binder 轻量高速的设计。
-3. **语义边界**：白名单里基本都是**“调用方的问题”**（没权限、传参非法、状态不对），应该直接甩回给客户端；而服务端内部故障（如 `IOException`、数据库挂了）本就不该直接把内部实现细节抛给调用方，应该自己兜底或通过**返回值/错误码**通知客户端。
-
-
-
-
-
-1. **定位是“高频小信令”，不是“大文件管道”**
-
-   Binder 专为**低延迟 RPC**（如启动 Activity、传 Intent、调系统接口）设计，每次通常只有几百字节到几 KB。如果允许传大块数据，会长时间霸占有限的 **Binder 线程池（默认最多 16 个线程）**，导致整个 App 甚至系统卡顿。
-
-2. **防止流氓 App 打垮系统服务（安全与稳定性）**
-
-   所有 App 都在和 `system_server` 通信。如果不限制大小，某个异常 App 发几个超大请求就能把 `system_server` 的缓冲区或内存打爆；限制 1MB（且异步 `oneway` 上限减半为 512KB）可以控制影响范围。
-
-3. **大数据有更优解（零拷贝）**
-
-   Binder 本身还是要做 **1 次内存拷贝**，传大对象效率并不高；而通过 Binder 传一个 **`SharedMemory`（ashmem 共享内存）** 或 **`ParcelFileDescriptor`（文件句柄）**，在 Binder 里只占几十字节，真正的数据通过共享内存实现 **0 次拷贝**。
-
-**一句话总结：** Binder 就像**传快递单号**的通道（1MB 绰绰有余），真正的大件货物应该放进**共享内存/文件**里，只把句柄通过 Binder 递过去。
-
-
-
-
+另外 oneway 方式是不能 throw Exception 的，因为它没有 reply。
 
 #### 死亡通知
 
-客户端怎么知道服务端进程“意外挂了”？（`onServiceDisconnected` 只在 Service 连接断开时回调，如果是通过参数拿到的回调 `IBinder` 或无 `ServiceConnection` 的 Binder，就需要自己监听。）
-
-- **原理**：客户端给 `BinderProxy` 注册一个 `IBinder.DeathRecipient` 监听器；一旦对端进程死亡，Binder 驱动会立刻通知并回调 `binderDied()`（运行在 **Binder 线程**）。
-- **标准写法**：
+死亡通知解决的是"对端进程死了，客户端如何及时知道"的问题：不必等到下次 transact 抛出 DeadObjectException 才发现。客户端在拿到的 BinderProxy 上调用 `linkToDeath()` 注册一个 `IBinder.DeathRecipient`；当服务端进程退出（crash、被杀、正常结束）时，Binder 驱动在释放其节点时发出死亡通知，客户端在 Binder 线程中收到 `binderDied()` 回调，可据此清理引用或发起重连。注意它只对跨进程 Binder 有效，同进程的本地 Binder 不会触发。前面学的 `RemoteCallbackList` 内部正是靠 `linkToDeath()` 感知客户端进程死亡，自动剔除失效的回调。
 
 ```java
 private final IBinder.DeathRecipient mDeathRecipient = new IBinder.DeathRecipient() {
@@ -1731,7 +1774,7 @@ private final IBinder.DeathRecipient mDeathRecipient = new IBinder.DeathRecipien
             mService.asBinder().unlinkToDeath(this, 0); // 解除监听
             mService = null;
         }
-        // 在这里触发重连逻辑（如重新 bindService）
+        // 在这里触发重连逻辑（如重新bindService）
     }
 };
 
@@ -1740,54 +1783,201 @@ mService = IRemoteService.Stub.asInterface(service);
 service.linkToDeath(mDeathRecipient, 0);
 ```
 
-*(顺便一提：前面学的 `RemoteCallbackList` 内部就是靠 `linkToDeath` 自动清理死掉的客户端回调的。)*
+那 `ServiceConnection.onServiceDisconnected()` 不够吗？但它的覆盖面窄，只存在于 `bindService()` 这一种拿 Binder 的方式。`ServiceManager.getService()` 拿的系统服务、AIDL 二次返回的子 Binder、Bundle 里传递的 Binder 都没有 ServiceConnection，`onServiceDisconnected()` 感知不到。
 
+```java
+// 系统服务（AMS、WMS、PackageManagerService等）不是用bindService绑定的，而是直接按名字从ServiceManager取
+IBinder b = ServiceManager.getService("window");
+IWindowManager wm = IWindowManager.Stub.asInterface(b);
 
+// 你bind了一个服务，但它的AIDL方法又返回了新的Binder接口：
+// IRemoteService.aidl
+interface IRemoteService {
+    IRemoteService2 createService();   // 返回的又是一个Binder
+}
+
+// Binder可以塞进Bundle跨进程传递 
+Bundle result = new Bundle();
+result.putBinder("worker", myWorkerBinder);
+return result;
+```
 
 #### 调用方身份
 
-#### `Binder.getCallingUid()` / `Binder.getCallingPid()`
+Binder 跨进程调用时，内核会把调用方的身份（UID/PID）附着在被调方处理这次调用的**线程**上。被调方可以通过下面的 API 读到它，也可以临时“切换”回自己的身份。
 
-- **作用**：在服务端 `Stub` 方法里，获取**发起这次 IPC 的客户端进程的 UID（应用身份）和 PID（进程 ID）**。
-- **为什么可靠**：这两个值由 **Binder 驱动从内核直接写入**，客户端无法伪造，专门用于服务端鉴权：
+1）读取调用方身份
+
+在服务端里，获取发起这次 IPC 的客户端进程的 UID（应用身份）和 PID（进程 ID），这两个值由 Binder 驱动从内核直接写入，客户端无法伪造，专门用于服务端鉴权。
 
 ```java
-// 服务端校验客户端是否有指定权限
-int result = checkCallingPermission("com.example.MY_PERMISSION");
-if (result != PackageManager.PERMISSION_GRANTED) {
-    throw new SecurityException("无权调用");
-}
+int uid = Binder.getCallingUid();   // 调用方进程的 UID
+int pid = Binder.getCallingPid();   // 调用方进程的 PID
 ```
 
-*(注意：如果在同进程调用，`getCallingUid/Pid` 返回的是当前进程自己。)*
+2）切换身份
 
-
-
-
-
-#### 2. `Binder.clearCallingIdentity()` / `Binder.restoreCallingIdentity(token)`
-
-- **场景**：假设 App A 调用你的系统/特权服务 B，服务 B 校验完 App A 合法后，**B 自己需要去调另一个高权限系统服务 C**。
-- **问题**：此时 Binder 线程里记录的“调用方身份”还是 **App A 的 UID**，直接调 C 会因为 App A 没权限而报错。
-- **解决**：先清除调用方身份（临时切换成 **B 自己的身份**），调完再恢复：
+假设 App A 调用服务 B，服务 B 校验完 App A 合法后，B 需要去调另一个服务 C，但此时 Binder 线程里记录的“调用方身份”还是 App A 的 UID，直接调 C，如果 C 中有鉴别 B 身份的逻辑，将会无法调用。所以要先清除调用方身份，调完再恢复。这个机制目的就是让服务端能用 `getCallingUid()` 知道是谁在调它。（Binder 身份是线程局部的，如果你在 B 里开一个新的线程调用 C，那将是以 B 的身份调用，但这样 A 的调用从同步变成了异步）
 
 ```java
-// 1. 先用 App A 的身份完成鉴权
-enforcePermission();
-
-// 2. 清除调用方身份，后续操作以服务端自己的 UID 执行
-long token = Binder.clearCallingIdentity();
+final long token = Binder.clearCallingIdentity();   // 把线程当前的Binder身份存入返回的token，暂存调用方身份，切回自己
 try {
-    callOtherPrivilegedService(); // 以服务端自身权限调用
+    // 这里Binder.getCallingUid()==本进程UID
+    doWork();
 } finally {
-    // 3. 务必在 finally 中恢复原调用方身份，避免污染后续代码
-    Binder.restoreCallingIdentity(token);
+    Binder.restoreCallingIdentity(token);           // 把token里的身份写回当前线程，还原为调用方身份
 }
 ```
 
+#### 名次大解析
+
+```java
+IMyService.aidl
+        ↓ AIDL 编译器
+IMyService.java
+        ├── IMyService 接口
+        ├── IMyService.Stub
+        └── IMyService.Stub.Proxy
+
+public interface IMyService extends android.os.IInterface {
+
+    String getName() throws RemoteException;
+
+    abstract class Stub extends Binder implements IMyService {
+        // 服务端接收和分发 Binder 调用
+    }
+
+    // 生成代码中还包含客户端代理
+    class Proxy implements IMyService {
+        // 把 getName() 转成 Binder transact 调用
+    }
+}
+```
+
+```
+客户端代码
+   ↓ 调用
+IMyService.Stub.Proxy     // AIDL 业务代理：写 Parcel、调用 transact
+   ↓ 持有
+android.os.BinderProxy    // 远程 Binder 的本地句柄
+   ↓ Binder 驱动
+IMyService.Stub           // 服务端 Binder：onTransact 分发请求
+   ↓ 调用
+你的业务实现
+```
+
+```
+客户端 bindService()
+   ↓
+ServiceConnection.onServiceConnected(ComponentName name, IBinder service)
+   ↓
+service 的实际类型通常是 android.os.BinderProxy
+   ↓
+IMyService.Stub.asInterface(service)
+   ↓
+queryLocalInterface(DESCRIPTOR)
+   ↓ 先在本地判断能不能直接调用；不能，才创建Proxy，后续通过transact()跨进程调用
+new IMyService.Stub.Proxy(service)
+   ↓
+客户端myService保存这个Proxy实例
+   ↓
+myService.getName()
+   ↓
+IMyService.Stub.Proxy.getName()
+   ↓ 写入接口标识、事务编号、方法参数到Parcel
+this.mRemote.transact(TRANSACTION_getName, data, reply, 0)
+   ↓ this.mRemote就是上面保存的BinderProxy（IBinder service）
+BinderProxy.transact()
+   ↓ 进入 native 层
+Binder 驱动
+   ↓ 跨进程传输
+服务端 IMyService.Stub.onTransact()
+   ↓ 根据 TRANSACTION_getName 分发
+从 Parcel 读取参数
+   ↓
+调用你的业务实现 getName()
+   ↓
+把返回值写入 reply Parcel
+   ↓ Binder 驱动返回
+客户端 Proxy 从 reply 读取返回值
+   ↓
+客户端拿到 getName() 的结果
 
 
 
+【初始化：拿到Binder，创建代理】
+
+客户端bindService()
+   ↓
+ServiceConnection.onServiceConnected(ComponentName name, IBinder service)
+   ↓ service跨进程时就是BinderProxy
+IMyService.Stub.asInterface(service)
+   ↓
+service.queryLocalInterface(DESCRIPTOR)
+   ↓ 只做本地查询；BinderProxy返回null，不发生IPC
+asInterface内部创建IMyService.Stub.Proxy
+   ↓ 示意写法：new IMyService.Stub.Proxy(service)（实际生成代码里是new Proxy(service)）
+this.mRemote = service
+   ↓ mRemote保存的就是这个BinderProxy
+返回IMyService.Stub.Proxy实例
+   ↓ 因为它implements IMyService
+客户端用IMyService类型保存为myService
+
+
+【调用：发起事务，服务端执行】
+
+myService.getName()
+   ↓ 运行时实际执行
+IMyService.Stub.Proxy.getName()
+   ↓ 写接口标识、方法参数到Parcel
+this.mRemote.transact(TRANSACTION_getName, data, reply, 0)
+   ↓ this.mRemote就是BinderProxy
+BinderProxy.transact()
+   ↓ 进入native层
+Binder驱动
+   ↓ 跨进程传输
+服务端IMyService.Stub.onTransact(code, data, reply, flags)
+   ↓ 校验接口标识、读取参数、按code分发
+调用你的业务实现getName()
+
+
+【返回：写回结果，客户端读取】
+
+服务端把返回值写入reply Parcel
+   ↓ 通常先writeNoException()，再写结果
+Binder驱动返回
+   ↓
+客户端Proxy从reply读取异常状态和返回值
+   ↓
+客户端拿到getName()的结果
+```
+
+回掉写法的一些问题：
+
+1）BinderProxy 是啥？
+
+由于跨进程内存隔离，真正的 `IRemoteCallback.Stub` 对象活在客户端进程的堆内存中，服务端不可能直接持有它的 Java 引用。因此客户端把 `Stub` 传过去时，Binder 驱动在内核中做了转换：
+
+- 客户端发出：Binder 实体（`BINDER_TYPE_BINDER`）。
+- 服务端收到：Binder 引用句柄（`BINDER_TYPE_HANDLE`），在 Java 层表现为 BinderProxy。
+
+(同进程场景不走 Binder 驱动，直接传递原对象引用；`asInterface()` 会通过 `queryLocalInterface()` 直接返回原 `Stub` 实体)
+
+2）为什么还要在 BinderProxy 外再包一层 `Stub.Proxy`？
+
+`data.readStrongBinder()` 拿到的 BinderProxy 是底层通用通信对象，只认 `transact(code, data, reply, flags)`，不认识业务方法（如 `onDone(String result)`）。
+
+`IRemoteCallback.Stub.asInterface(b)` 将其包装为 `IRemoteCallback.Stub.Proxy`（内部持有 `mRemote = b`），负责把业务方法“翻译”成 Binder 通信：
+
+谁收到裸 IBinder，谁就调 asInterface。
+
+- bindService 让**客户端**收到裸 IBinder → 客户端在 `onServiceConnected` 调 `ICalc.Stub.asInterface()`。
+- registerCallback 让**服务端**收到裸 IBinder → 服务端在 `onTransact` 调 `IRemoteCallback.Stub.asInterface()`。
+
+不用 AIDL、纯原生 Binder 的写法，根本没有 Stub、Proxy 和 asInterface——客户端直接拿裸的 IBinder调 transact()，服务端直接继承 Binder 重写 `onTransact()`：
+
+- **原生 Binder**：只有 `IBinder.transact()` 和 `Binder.onTransact()`，每次调用都要自己管 `code`、手动打包/拆包 `Parcel`、手动 `recycle()`，非常繁琐且易错。
+- **AIDL**：本质只是个**代码生成工具**——帮你把上面那套 Parcel 打包/拆包模板代码封装成 Stub（服务端）和 Proxy（客户端），再配一个 `asInterface()` 帮你把裸 IBinder 包成 Proxy，让你能直接写 `calcService.add(1, 2)`。
 
 ### 使用 ContentProvider
 
@@ -1807,19 +1997,235 @@ ContentProvider 是系统预先定义好接口的 Binder 服务。AIDL 让你自
 
 ## Binder 连接池
 
+Binder 连接池是一种应用层 IPC 架构：每个客户端进程只绑定一个 Service，再通过统一的 Binder 查询接口获取不同的业务接口，相当于是一个注册表或远程服务门面。
 
+假设服务端进程提供三个 AIDL 接口：
+
+```
+ICompute          计算服务
+ISecurityCenter   安全服务
+IDownloadManager  下载服务
+```
+
+如果每个接口都对应一个 Service：
+
+```
+客户端
+ ├── bind ComputeService
+ ├── bind SecurityService
+ └── bind DownloadService
+```
+
+会产生以下问题：Service 数量随业务增加，客户端需要维护多个 ServiceConnection，每个模块都要处理绑定成功、连接断开和 Binder 死亡，代码重复。
+
+Binder 连接池将结构改为：
+
+```
+客户端
+   │
+   │ 一次bindService()
+   ▼
+BinderPoolService
+   │
+   ▼
+IBinderPool
+   │
+   ├── ICompute
+   ├── ISecurityCenter
+   └── IDownloadManager
+```
+
+客户端先获取总入口，再根据业务类型获取具体接口。
+
+```
+客户端进程                                  服务端进程
+    │                                          │
+    │ bindService()                            │
+    │─────────────────────────────────────────▶│
+    │                                          │ onBind()
+    │◀─────────────────────────────────────────│
+    │ 返回IBinderPool的Binder               │
+    │                                          │
+    │ queryBinder(COMPUTE)                     │
+    │─────────────────────────────────────────▶│
+    │                                          │ 返回compute Binder
+    │◀─────────────────────────────────────────│
+    │                                          │
+    │ ICompute.Stub.asInterface(binder)        │
+    │ 得到ICompute.Proxy                       │
+    │                                          │
+    │ compute.add(1, 2)                        │
+    │─────────────────────────────────────────▶│
+    │                                          │ ComputeImpl.add()
+    │                                          │ 运行在Binder工作线程
+    │◀─────────────────────────────────────────│
+    │ 返回计算结果                             │
+```
+
+代码实现：
+
++ IBinderPool：定义统一的 Binder 查询接口
++ BinderPoolImpl：保存业务 Binder，并根据编号返回对应对象
++ BinderPoolService：对外提供 BinderPoolImpl
++ 客户端连接管理器：负责绑定、解绑、连接状态、死亡通知和重连
++ 业务 AIDL 接口：提供真正的计算、安全、下载等能力
+
+SDK-Binder：
+
+```java
+// 定义统一查询接口
+// IBinderPool.aidl
+interface IBinderPool {
+    IBinder queryBinder(int binderCode);
+}
+
+// 业务接口仍然独立定义
+// ICompute.aidl
+interface ICompute {
+    int add(int a, int b);
+}
+// ISecurityCenter.aidl
+interface ISecurityCenter {
+    String encrypt(String content);
+}
+
+// 定义业务编号
+public final class BinderCode {
+    public static final int COMPUTE = 1;
+    public static final int SECURITY = 2;
+
+    private BinderCode() {
+    }
+}
+```
+
+服务端实现：
+
+```java
+// 实现业务接口
+public class ComputeImpl extends ICompute.Stub {
+    @Override
+    public int add(int a, int b) {
+        return a + b;
+    }
+}
+public class SecurityCenterImpl extends ISecurityCenter.Stub {
+    @Override
+    public String encrypt(String content) {
+        return content;
+    }
+}
+```
+
+```java
+// 实现Binder分发器
+public class BinderPoolImpl extends IBinderPool.Stub {
+    private final ICompute.Stub compute = new ComputeImpl();
+    private final ISecurityCenter.Stub securityCenter = new SecurityCenterImpl();
+
+    @Override
+    public IBinder queryBinder(int binderCode) {
+        switch (binderCode) {
+            case BinderCode.COMPUTE:
+                return compute;
+            case BinderCode.SECURITY:
+                return securityCenter;
+            default:
+                return null;
+        }
+    }
+}
+```
+
+```java
+// 提供统一Service
+public class BinderPoolService extends Service {
+    private final IBinderPool.Stub binderPool = new BinderPoolImpl();
+ 
+    @Override
+    public IBinder onBind(Intent intent) {
+        return binderPool;
+    }
+}
+```
+
+客户端实现：
+
+```java
+// 获取总入口
+private final ServiceConnection serviceConnection = new ServiceConnection() {
+    @Override
+    public void onServiceConnected(ComponentName name, IBinder service) {
+        IBinderPool binderPool = IBinderPool.Stub.asInterface(service);
+        onBinderPoolReady(binderPool);
+    }
+
+    @Override
+    public void onServiceDisconnected(ComponentName name) {
+        onBinderPoolUnavailable();
+    }
+};
+
+// 绑定总服务
+Intent intent = new Intent(appContext, BinderPoolService.class);
+appContext.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE);
+```
+
+```java
+// 查询并调用业务接口
+private void onBinderPoolReady(IBinderPool binderPool) {
+    ioExecutor.execute(() -> {
+        try {
+            IBinder binder = binderPool.queryBinder(BinderCode.COMPUTE);
+
+            if (binder == null) {
+                return;
+            }
+
+            ICompute compute = ICompute.Stub.asInterface(binder);
+
+            int result = compute.add(1, 2);
+        } catch (RemoteException e) {}
+    });
+}
+```
+
+注意上面是连接池，并不是线程池。每个使用 Binder 的进程都有一组专门处理入站 IPC（别人调我）的线程，默认最多 15 个，内核按需拉起（由内核驱动和用户态 ProcessState / IPCThreadState 共同管理），别人调你的 AIDL 方法，跑在 `Binder:xxx` 线程（线程名可查，`Binder:<pid>_<序号>`，比如 `Binder:1234_3`）。
 
 ## 选用合适的 IPC 方式
 
+| IPC 方式                                                     | 核心特点                           | 什么时候选                                                 | 限制 / 注意点                                                |
+| ------------------------------------------------------------ | ---------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------ |
+| **BroadcastReceiver**                                        | 一对多、异步、松耦合               | 全局 / 跨进程事件通知                                      | Android 8+ 隐式广播大幅受限；不适合高频 / 大数据；注意权限；App 内事件优先用 Flow/LiveData |
+| **ContentProvider**                                          | 底层 Binder，标准 CRUD 接口        | 跨进程共享结构化数据（数据库）或文件（`FileProvider`）     | 偏数据访问，不适合通用 RPC（有 `call()` 但不推荐滥用）       |
+| **Messenger**                                                | 底层 AIDL + Handler，串行队列      | 一对一单消息通信，无需并发、无需返回值                     | 串行执行不支持高并发；只传 `Message`/`Bundle`，非方法级 RPC；要返回值/并发就换 AIDL |
+| **AIDL**                                                     | 直接封装 Binder，支持多线程并发    | 高频、复杂 RPC、需双向回调、服务端需并发处理               | 需自行保证线程安全；单次传输受 ~1MB 限制；接口多时配合 Binder 连接池 |
+| **共享内存**（`SharedMemory` API 27+ / 旧 `Ashmem`，配合 Binder 传 fd） | 共享内存，数据近乎零拷贝           | 传输大数据（图片、音视频帧、大文件），绕过 Binder 1MB 限制 | 需自己处理同步 / 锁；新代码优先 `SharedMemory`               |
+| **Socket / LocalSocket**                                     | 流式传输，支持跨设备或 Native 通信 | 持续流式数据、与 Native 守护进程通信、跨设备 / 跨语言      | 拷贝开销高于 Binder（Binder 一次拷贝，Socket 两次）；需自定义协议与鉴权 |
+| 文件 / 键值共享（MMKV / 数据库）                             | 持久化存储                         | 低并发、非实时的配置或数据共享                             | 朴素文件读写无实时通知；原生 `SharedPreferences` 多进程不安全；MMKV（mmap + 多进程模式）支持多进程与变更通知 |
 
+一句话选型口诀：
 
-| 场景           | 现代方案                                      | 优势                     |
-| :------------- | :-------------------------------------------- | :----------------------- |
-| 跨进程接口调用 | **AIDL**                                      | 类型安全、并发、语义清晰 |
-| 跨进程数据共享 | **ContentProvider**                           | 标准化、支持 CRUD        |
-| 事件通知       | **BroadcastReceiver / LocalBroadcastManager** | 一对多、解耦             |
-| 应用内通信     | **LiveData / Flow**                           | 响应式、生命周期感知     |
-| 简单数据传递   | **SharedPreferences / DataStore**             | 轻量、持久化             |
+- **传事件** → Broadcast
+- **共享数据 / 文件** → ContentProvider
+- **一对一简单消息、不要返回值** → Messenger
+- **复杂 / 高并发 RPC、要返回值** → AIDL
+- **传超大块数据** → Binder 传 fd + 共享内存（`SharedMemory`）
+- **长连接流式 / 跨设备 / 跨语言** → Socket
+- **低并发非实时配置共享** → MMKV / 数据库
+
+三个高频纠结点：
+
+- **Messenger vs AIDL**：不要返回值、量小、可串行 → Messenger；要返回值 / 并发 / 多接口 → AIDL。
+- **AIDL vs ContentProvider**：传"**行为 / 方法**" → AIDL；传"**数据 / 记录**" → ContentProvider（底层都是 Binder）。
+- **什么时候才用 Socket**：只有跨网络、跨语言、非 Binder 环境；同设备 App 间优先 Binder 系。
+
+底层机制小结：
+
+- **Binder 系**（Intent、Broadcast、ContentProvider、Messenger、AIDL）本质都走 Binder，一次拷贝，同机高效。
+- **Messenger = AIDL 的轻量封装**，串行、单向为主，没过时，只是场景窄。
+- **大数据**用共享内存传 fd 绕过 1MB；**跨设备 / 跨语言**才用 Socket。
+- **不要用**朴素文件读写或 `SharedPreferences` 多进程模式做实时 IPC。
 
 
 
